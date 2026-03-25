@@ -10,7 +10,7 @@ import streamlit as st
 
 
 st.set_page_config(
-    page_title="EV Junction Demand Forecaster",
+    page_title="Energy Demand Forecaster",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -45,8 +45,44 @@ div[data-testid="stMetric"] {
 </style>
 """, unsafe_allow_html=True)
 
-st.title("⚡ EV Junction Demand Forecaster")
-st.caption("Traffic forecasting, demand calculations, and hourly profiles in one polished app.")
+st.title("⚡ Energy Demand Forecaster")
+st.caption("Traffic forecasting, demand calculations, and hourly profiles.")
+
+
+st.markdown(
+    """
+<div class="summary-card">
+
+<h3>Welcome! </h3>
+
+<b>How to use the app:</b>
+
+<ol>
+<li>
+<b>Upload</b> the traffic counts <code>.csv</code> file using the uploader in the sidebar. 
+You can download the traffic count datasets from 
+<a href="https://roadtraffic.dft.gov.uk/downloads" target="_blank">
+DfT traffic count downloads
+</a>.
+</li>
+
+<li>
+Once the file is uploaded, the traffic forecast will update automatically when you change forecast settings such as the <b>baseline year</b>, <b>target year</b>, <b>growth rate</b>, or <b>confidence interval</b>. The growth slope after the baseline year remains consistent with the assumed growth to 2060.
+</li>
+
+<li>
+Open the <b>Traffic Forecast</b> tab and use the dropdown menus to explore projections for different monitoring points and vehicle classes.
+</li>
+
+<li>
+Edit the assumptions in the <b>Inputs & Assumptions</b> tab to see how the energy demand changes dynamically in the <b>Demand Results</b> tab.
+</li>
+</ol>
+
+</div>
+""",
+    unsafe_allow_html=True
+)
 
 
 YEAR_COL = "year"
@@ -116,6 +152,9 @@ DEFAULT_EV_SHARE = {
 DEFAULT_S_PUBLIC = 0.30
 DEFAULT_S_ENROUTE = 0.70
 DEFAULT_E_SESSION = 27.0
+GROWTH_ANCHOR_YEAR = 2060
+
+VEHICLE_ORDER = ["Buses and coaches", "Cars and taxis", "Two wheeled motor vehicles", "LGVs", "HGVs"]
 
 
 def nice_vehicle_name(col: str) -> str:
@@ -197,6 +236,7 @@ def build_piecewise_projection(
     pivot_year: int,
     target_year: int,
     growth_total: float,
+    growth_anchor_year: int,
 ):
     years = future_years.astype(int)
     pred = pred_lin.copy()
@@ -209,8 +249,12 @@ def build_piecewise_projection(
 
     after_mask = years > pivot_year
     if np.any(after_mask):
-        denom = float(target_year - pivot_year)
-        factor = 1.0 + growth_total * ((years[after_mask] - pivot_year) / denom)
+        denom = float(growth_anchor_year - pivot_year)
+        if denom <= 0:
+            factor = np.ones_like(years[after_mask], dtype=float)
+        else:
+            factor = 1.0 + growth_total * ((years[after_mask] - pivot_year) / denom)
+
         pred[after_mask] = pivot_pred * factor
         if np.isfinite(pivot_low) and np.isfinite(pivot_high):
             ci_low[after_mask] = pivot_low * factor
@@ -344,7 +388,7 @@ def run_forecast_pipeline(df: pd.DataFrame, excluded_points: List[str], drop_yea
             pred_lin, ci_low_lin, ci_high_lin, a, b, r2 = linear_fit_with_ci(
                 df_fit_v[YEAR_COL].to_numpy(), df_fit_v[vcol].to_numpy(), future_years, ci_level
             )
-            pred, ci_low, ci_high = build_piecewise_projection(future_years, pred_lin, ci_low_lin, ci_high_lin, pivot_year, target_year, growth_total)
+            pred, ci_low, ci_high = build_piecewise_projection(future_years, pred_lin, ci_low_lin, ci_high_lin, pivot_year, target_year, growth_total, GROWTH_ANCHOR_YEAR)
             ci_low, ci_high = mask_ci_before_year(future_years, ci_low, ci_high, projection_start_year)
 
             years_int = future_years.astype(int)
@@ -477,10 +521,10 @@ def hourly_profile_table(total_df: pd.DataFrame, hourly_percentages: List[float]
 
 def default_assumptions_table():
     return pd.DataFrame({
-        "Vehicle class": ["Buses and coaches", "Cars and taxis", "Two wheeled motor vehicles", "LGVs", "HGVs"],
-        "Daily km": [DEFAULT_DAILY_KM["Buses and coaches"], DEFAULT_DAILY_KM["Cars and taxis"], DEFAULT_DAILY_KM["Two wheeled motor vehicles"], DEFAULT_DAILY_KM["LGVs"], DEFAULT_DAILY_KM["HGVs"]],
-        "Consumption (kWh/km)": [DEFAULT_KWH_PER_KM["Buses and coaches"], DEFAULT_KWH_PER_KM["Cars and taxis"], DEFAULT_KWH_PER_KM["Two wheeled motor vehicles"], DEFAULT_KWH_PER_KM["LGVs"], DEFAULT_KWH_PER_KM["HGVs"]],
-        "EV share (%)": [DEFAULT_EV_SHARE["Buses and coaches"], DEFAULT_EV_SHARE["Cars and taxis"], DEFAULT_EV_SHARE["Two wheeled motor vehicles"], DEFAULT_EV_SHARE["LGVs"], DEFAULT_EV_SHARE["HGVs"]],
+        "Vehicle class": VEHICLE_ORDER,
+        "Daily km": [DEFAULT_DAILY_KM[v] for v in VEHICLE_ORDER],
+        "Consumption (kWh/km)": [DEFAULT_KWH_PER_KM[v] for v in VEHICLE_ORDER],
+        "EV share (%)": [DEFAULT_EV_SHARE[v] for v in VEHICLE_ORDER],
     })
 
 
@@ -499,8 +543,7 @@ def build_demand_inputs(avg_df: pd.DataFrame) -> pd.DataFrame:
         "avg_ci_low_2060": "Lower (veh/day)",
         "avg_ci_high_2060": "Upper (veh/day)"
     })[["Vehicle class", "Center (veh/day)", "Lower (veh/day)", "Upper (veh/day)"]]
-    ordered = ["Buses and coaches", "Cars and taxis", "Two wheeled motor vehicles", "LGVs", "HGVs"]
-    traffic_df["Vehicle class"] = pd.Categorical(traffic_df["Vehicle class"], categories=ordered, ordered=True)
+    traffic_df["Vehicle class"] = pd.Categorical(traffic_df["Vehicle class"], categories=VEHICLE_ORDER, ordered=True)
     return traffic_df.sort_values("Vehicle class").reset_index(drop=True)
 
 
@@ -538,6 +581,22 @@ def summary_text_demand(total_df: pd.DataFrame, demand_df: pd.DataFrame) -> str:
     )
 
 
+def collect_assumptions_from_widgets() -> pd.DataFrame:
+    rows = []
+    for vehicle in VEHICLE_ORDER:
+        rows.append({
+            "Vehicle class": vehicle,
+            "Daily km": st.session_state.get(f"daily_km_{vehicle}", DEFAULT_DAILY_KM[vehicle]),
+            "Consumption (kWh/km)": st.session_state.get(f"kwh_per_km_{vehicle}", DEFAULT_KWH_PER_KM[vehicle]),
+            "EV share (%)": st.session_state.get(f"ev_share_{vehicle}", DEFAULT_EV_SHARE[vehicle]),
+        })
+    return pd.DataFrame(rows)
+
+
+def collect_hourly_profile_from_widgets() -> List[float]:
+    return [st.session_state.get(f"hour_pct_{h}", DEFAULT_HOURLY_PROFILE[h]) for h in range(24)]
+
+
 with st.sidebar:
     st.header("Forecast run")
     uploaded_data = st.file_uploader(
@@ -547,11 +606,11 @@ with st.sidebar:
     )
     excluded_points_text = st.text_input("Excluded points", value=",".join(map(str, DEFAULT_EXCLUDE_POINTS)))
     drop_years_text = st.text_input("Years excluded from fitting", value=",".join(map(str, DEFAULT_DROP_YEARS)))
-    pivot_year = st.number_input("Pivot year", value=2025, step=1)
+    pivot_year = st.number_input("Baseline year", value=2025, step=1)
     target_year = st.number_input("Target year", value=2060, step=1)
-    growth_total = st.number_input("Total growth from pivot to target", value=0.27, step=0.01, format="%.2f")
+    growth_total = st.number_input("Growth rate from baseline to target year", value=0.27, step=0.01, format="%.2f")
     ci_level = st.slider("Confidence interval level", min_value=0.80, max_value=0.99, value=0.90, step=0.01)
-    run_button = st.button("Run forecast", use_container_width=True)
+    run_button = st.button("Run forecast now", use_container_width=True)
 
 for key, default in {
     "forecast_ran": False,
@@ -564,7 +623,7 @@ for key, default in {
     if key not in st.session_state:
         st.session_state[key] = default
 
-if uploaded_data is not None and run_button:
+if uploaded_data is not None:
     try:
         df_input = read_uploaded_table(uploaded_data)
         excluded_points = [x.strip() for x in excluded_points_text.split(",") if x.strip()]
@@ -580,47 +639,84 @@ if uploaded_data is not None and run_button:
         st.session_state.forecast_ran = True
     except Exception as e:
         st.error(f"Could not run forecast: {e}")
+elif run_button:
+    st.info("Please upload a filtered traffic counts file first.")
 
 tab1, tab2, tab3 = st.tabs(["⚙️ Inputs & Assumptions", "📈 Traffic Forecast", "⚡ Demand Results"])
 
 with tab1:
-    st.markdown('<div class="summary-card"><b>Inputs.</b> All editable forecast and demand assumptions are grouped here.</div>', unsafe_allow_html=True)
+    st.markdown('<div class="summary-card"><b>Inputs.</b> Edit assumptions here.<br><span class="small-note">All current input values are those derived from the analysis presented in the report.</span></div>', unsafe_allow_html=True)
     st.markdown("### Demand-side assumptions")
 
     st.markdown('<div class="eq-card"><div class="eq-title">1) Vehicle theoretical energy demand</div>E<sub>theoretical</sub> = daily km × kWh/km</div>', unsafe_allow_html=True)
-    base_assumptions = default_assumptions_table()
-    st.data_editor(
-        base_assumptions[["Vehicle class", "Daily km", "Consumption (kWh/km)"]],
-        use_container_width=True, hide_index=True, num_rows="fixed", key="energy_inputs_editor"
-    )
+    header = st.columns([2, 1, 1, 1])
+    header[0].markdown("**Vehicle class**")
+    header[1].markdown("**Daily km**")
+    header[2].markdown("**kWh/km**")
+    header[3].markdown("**EV share (%)**")
+
+    for vehicle in VEHICLE_ORDER:
+        cols = st.columns([2, 1, 1, 1])
+        cols[0].write(vehicle)
+        cols[1].number_input(
+            f"Daily km — {vehicle}",
+            min_value=0.0,
+            value=float(DEFAULT_DAILY_KM[vehicle]),
+            step=0.1,
+            format="%.4f",
+            key=f"daily_km_{vehicle}",
+            label_visibility="collapsed",
+        )
+        cols[2].number_input(
+            f"kWh/km — {vehicle}",
+            min_value=0.0,
+            value=float(DEFAULT_KWH_PER_KM[vehicle]),
+            step=0.01,
+            format="%.4f",
+            key=f"kwh_per_km_{vehicle}",
+            label_visibility="collapsed",
+        )
+        cols[3].number_input(
+            f"EV share (%) — {vehicle}",
+            min_value=0.0,
+            max_value=100.0,
+            value=float(DEFAULT_EV_SHARE[vehicle]),
+            step=1.0,
+            format="%.1f",
+            key=f"ev_share_{vehicle}",
+            label_visibility="collapsed",
+        )
 
     st.markdown('<div class="eq-card"><div class="eq-title">2) Site charging share</div>S<sub>site</sub> = S<sub>public</sub> × S<sub>en-route</sub></div>', unsafe_allow_html=True)
     s1, s2, s3 = st.columns(3)
-    st.session_state["s_public_input"] = s1.number_input("S_public", min_value=0.0, max_value=1.0, value=DEFAULT_S_PUBLIC, step=0.01, format="%.2f")
-    st.session_state["s_enroute_input"] = s2.number_input("S_en-route", min_value=0.0, max_value=1.0, value=DEFAULT_S_ENROUTE, step=0.01, format="%.2f")
-    st.session_state["e_session_input"] = s3.number_input("E_session (kWh/session)", min_value=0.1, value=DEFAULT_E_SESSION, step=1.0)
+    s1.number_input("S_public", min_value=0.0, max_value=1.0, value=DEFAULT_S_PUBLIC, step=0.01, format="%.2f", key="s_public_input")
+    s2.number_input("S_en-route", min_value=0.0, max_value=1.0, value=DEFAULT_S_ENROUTE, step=0.01, format="%.2f", key="s_enroute_input")
+    s3.number_input("E_session (kWh/session)", min_value=0.1, value=DEFAULT_E_SESSION, step=1.0, key="e_session_input")
 
-    st.markdown('<div class="eq-card"><div class="eq-title">3) EV fleet share</div>Set the EV share used in the final demand equation for each vehicle class.</div>', unsafe_allow_html=True)
-    st.data_editor(
-        base_assumptions[["Vehicle class", "EV share (%)"]],
-        use_container_width=True, hide_index=True, num_rows="fixed", key="ev_share_editor"
-    )
-
-    st.markdown('<div class="eq-card"><div class="eq-title">4) Hourly profile</div>The daily total demand is distributed across 24 hours using this percentage profile.</div>', unsafe_allow_html=True)
-    st.data_editor(
-        pd.DataFrame({"Hour": list(range(24)), "% of Daily Traffic": DEFAULT_HOURLY_PROFILE}),
-        use_container_width=True, hide_index=True, num_rows="fixed", key="hourly_profile_editor"
-    )
+    st.markdown('<div class="eq-card"><div class="eq-title">3) Hourly profile</div>The daily total demand is distributed across 24 hours using this percentage profile.</div>', unsafe_allow_html=True)
+    for row_start in range(0, 24, 4):
+        cols = st.columns(4)
+        for i, hour in enumerate(range(row_start, min(row_start + 4, 24))):
+            cols[i].number_input(
+                f"Hour {hour} (%)",
+                min_value=0.0,
+                value=float(DEFAULT_HOURLY_PROFILE[hour]),
+                step=0.01,
+                format="%.2f",
+                key=f"hour_pct_{hour}",
+            )
 
     st.markdown("### Forecast-side assumptions")
     fc1, fc2, fc3 = st.columns(3)
     fc1.info(f"Excluded points: {excluded_points_text}")
     fc2.info(f"Excluded fit years: {drop_years_text}")
-    fc3.info(f"Growth from {int(pivot_year)} to {int(target_year)}: {growth_total:.2f}")
+    fc3.info(f"Growth assumption: {growth_total:.2f} from {int(pivot_year)} to {GROWTH_ANCHOR_YEAR}")
+
+    st.caption("These inputs update the demand outputs dynamically. Forecast settings in the sidebar also update the traffic counts and confidence intervals automatically once a file has been uploaded.")
 
 with tab2:
     if not st.session_state.forecast_ran:
-        st.info("Upload your filtered dataset in the sidebar and click **Run forecast**.")
+        st.info("Upload the filtered traffic counts file in the sidebar and click **Run forecast** to begin.")
     else:
         master_df = st.session_state.master_df
         avg_df = st.session_state.avg_df
@@ -628,21 +724,29 @@ with tab2:
         plots = st.session_state.plots
 
         st.markdown(f'<div class="summary-card"><b>Key findings.</b> {summary_text_forecast(master_df, avg_df, int(target_year))}</div>', unsafe_allow_html=True)
+        st.caption(f"Post-baseline growth is interpolated along the same slope implied by the assumed {growth_total:.0%} increase from {int(pivot_year)} to {GROWTH_ANCHOR_YEAR}.")
 
-        c1, c2, c3 = st.columns(3)
+        c1, c2 = st.columns(2)
         c1.metric("Included points", int(master_df["point_id"].nunique()))
-        c2.metric("Vehicle rows analysed", int((master_df["note"].fillna("") == "").sum()))
-        c3.metric("Target year", int(target_year))
+        c2.metric("Target year", int(target_year))
 
-        st.markdown("### Average forecast by vehicle type")
+        st.markdown('<div class="eq-card"><div class="eq-title">Average forecast by vehicle type across included points </div></div>', unsafe_allow_html=True)
         if not avg_df.empty:
             avg_show = avg_df.copy()
             avg_show["vehicle"] = avg_show["vehicle"].map(lambda x: DISPLAY_VEHICLES.get(x, x))
-            st.dataframe(avg_show, use_container_width=True, height=240)
+            avg_show = avg_show.rename(columns={
+                "vehicle": "vehicle",
+                "avg_projected_2025": f"avg projected {int(pivot_year)}",
+                "avg_projected_2060": f"avg projected {int(target_year)}",
+                "avg_ci_low_2060": f"avg CI low {int(target_year)}",
+                "avg_ci_high_2060": f"avg CI high {int(target_year)}",
+            })
+            cols_to_show = ["vehicle", f"avg projected {int(pivot_year)}", f"avg projected {int(target_year)}", f"avg CI low {int(target_year)}", f"avg CI high {int(target_year)}"]
+            st.dataframe(avg_show[cols_to_show], use_container_width=True, height=240)
         else:
             st.warning("No average forecast table available.")
 
-        st.markdown("### Point forecast plots (with 90% CI)")
+        st.markdown(f"### Point forecast plots (with {int(ci_level*100)}% CI)")
         col_left, col_right = st.columns([1, 2])
 
         available_points = sorted(point_tables.keys(), key=lambda x: str(x))
@@ -661,10 +765,24 @@ with tab2:
             col_right.pyplot(fig, use_container_width=True)
 
         st.markdown("### Forecast summary table")
-        st.dataframe(master_df, use_container_width=True, height=300)
+        master_df_show = master_df.copy()
+        master_df_show = master_df_show.rename(columns={
+            "projected_2025": f"projected_{int(pivot_year)}",
+            "projected_2060": f"projected_{int(target_year)}",
+            "ci_low_2060": f"ci_low_{int(target_year)}",
+            "ci_high_2060": f"ci_high_{int(target_year)}",
+        })
+        st.dataframe(master_df_show, use_container_width=True, height=300)
 
         st.markdown("### Table for selected point")
-        st.dataframe(point_tables[selected_point], use_container_width=True, height=260)
+        point_table_show = point_tables[selected_point].copy()
+        point_table_show = point_table_show.rename(columns={
+            "projected_2025": f"projected_{int(pivot_year)}",
+            "projected_2060": f"projected_{int(target_year)}",
+            "ci_low_2060": f"ci_low_{int(target_year)}",
+            "ci_high_2060": f"ci_high_{int(target_year)}",
+        })
+        st.dataframe(point_table_show, use_container_width=True, height=260)
 
         excel_bytes = build_excel_download(point_tables, master_df, avg_df)
         st.download_button(
@@ -683,24 +801,19 @@ with tab3:
             st.warning("No valid forecast averages are available.")
         else:
             traffic_df = build_demand_inputs(avg_df)
-            base_assumptions = default_assumptions_table()
 
-            energy_editor = st.session_state.get("energy_inputs_editor", base_assumptions[["Vehicle class", "Daily km", "Consumption (kWh/km)"]].copy())
-            theoretical_df = compute_theoretical_energy(energy_editor.copy()) if isinstance(energy_editor, pd.DataFrame) else compute_theoretical_energy(base_assumptions[["Vehicle class", "Daily km", "Consumption (kWh/km)"]].copy())
+            assumptions = collect_assumptions_from_widgets()
+            theoretical_df = compute_theoretical_energy(assumptions[["Vehicle class", "Daily km", "Consumption (kWh/km)", "EV share (%)"]].copy())
 
             s_public = float(st.session_state.get("s_public_input", DEFAULT_S_PUBLIC))
             s_enroute = float(st.session_state.get("s_enroute_input", DEFAULT_S_ENROUTE))
             e_session = float(st.session_state.get("e_session_input", DEFAULT_E_SESSION))
 
             cp_df, s_site = compute_charging_probabilities(theoretical_df.copy(), s_public, s_enroute, e_session)
-
-            ev_share_editor = st.session_state.get("ev_share_editor", base_assumptions[["Vehicle class", "EV share (%)"]].copy())
-            full_assumptions = cp_df.merge(ev_share_editor, on="Vehicle class", how="left") if isinstance(ev_share_editor, pd.DataFrame) else cp_df.merge(base_assumptions[["Vehicle class", "EV share (%)"]], on="Vehicle class", how="left")
+            full_assumptions = cp_df.copy()
 
             demand_df, total_df = compute_demand_tables(traffic_df, full_assumptions)
-
-            hourly_editor = st.session_state.get("hourly_profile_editor", pd.DataFrame({"Hour": list(range(24)), "% of Daily Traffic": DEFAULT_HOURLY_PROFILE}))
-            hourly_list = hourly_editor["% of Daily Traffic"].tolist() if isinstance(hourly_editor, pd.DataFrame) else DEFAULT_HOURLY_PROFILE
+            hourly_list = collect_hourly_profile_from_widgets()
             hourly_df = hourly_profile_table(total_df, hourly_list)
 
             st.markdown(f'<div class="summary-card"><b>Key findings.</b> {summary_text_demand(total_df, demand_df)}</div>', unsafe_allow_html=True)
@@ -714,6 +827,13 @@ with tab3:
                 cA.metric("Central daily demand", f"{center_daily:,.0f} kWh/day")
                 cB.metric("Central annual demand", f"{center_annual:,.0f} kWh/year")
                 cC.metric("Peak central hour", f"{peak_hour}:00")
+
+            st.markdown(f"### Derived assumption values and projected traffic demand inputs for {int(target_year)}")
+            st.dataframe(
+                full_assumptions[["Vehicle class", "Daily km", "Consumption (kWh/km)", "EV share (%)", "E_theoretical (kWh/day)", "S_site", "Charging probability (%)"]],
+                use_container_width=True,
+                height=240
+            )
 
             st.markdown("### Demand by vehicle class and scenario")
             st.dataframe(demand_df, use_container_width=True, height=300)
@@ -754,6 +874,6 @@ with tab3:
             )
 
 st.markdown(
-    '<p class="small-note">This version keeps HGV demand based on all_HGVs, fixes the truncated DfT column names, restores the point-level forecast plots with 90% confidence intervals and dropdowns, and keeps the inputs in a separate first tab.</p>',
+    '<p class="small-note">This version uses input widgets that rerun the app automatically, so demand outputs update dynamically whenever you change a parameter.</p>',
     unsafe_allow_html=True
 )
